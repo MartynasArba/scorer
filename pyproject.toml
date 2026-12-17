@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scorer"
+version = "1.0.0"
+description = "Sleep scoring (Wake / NREM / REM) from a single cortical channel in 4-second windows"
+readme = "scorer/README.md"
+requires-python = ">=3.11"
+# Install PyTorch with the CUDA build for your GPU first (https://pytorch.org/get-started/locally/);
+# pip then keeps that build instead of fetching a default one.
+dependencies = [
+    "torch",
+    "torchaudio",
+    "numpy",
+    "scipy",
+    "pandas",
+    "scikit-learn",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+gui = ["PyQt5"]
+conversions = ["pyedflib"]
+memlog = ["psutil"]
+all = ["PyQt5", "pyedflib", "psutil"]
+
+[project.scripts]
+scorer-pipeline = "scorer.pipeline.run:main"
+scorer-gui = "scorer.gui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["scorer*"]
+
+[tool.setuptools.package-data]
+scorer = ["config/*.toml", "README.md", "CHANGELOG.md", "requirements.txt"]

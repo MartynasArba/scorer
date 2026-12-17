@@ -1,0 +1,13 @@
+# Python 3.11 or newer (the config loader uses tomllib).
+# Install PyTorch first, with the CUDA build that matches your GPU driver:
+#   https://pytorch.org/get-started/locally/   (pick torch + torchaudio)
+torch
+torchaudio
+numpy
+scipy
+pandas
+scikit-learn
+matplotlib
+PyQt5            # GUI only
+pyedflib         # external dataset conversions only (EDF files)
+psutil           # optional: adds process RAM to memory log lines

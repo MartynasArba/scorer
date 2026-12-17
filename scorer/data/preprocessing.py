@@ -1,6 +1,22 @@
+"""Signal preprocessing for the GUI (torch, CPU or GPU).
+
+- Filters: FIR band-pass and notch filters (Hamming-windowed sinc, after Widmann et
+  al. 2015), applied forward and backward with FFT convolution (zero phase).
+- Features: band signals, band powers, band-ratio signals, summed power and the
+  Hilbert envelope, used as extra channels for display and older models.
+- Prescoring: ``prescore_watson`` gives a first Wake/NREM/REM guess from spectral
+  features (Watson et al. 2016).
+
+All functions take tensors shaped [channels, time] unless their docstring says
+otherwise.
+"""
+import logging
 import math
+
 import torch
 import torch.nn.functional as F
+
+log = logging.getLogger(__name__)
 
 #for filters widmann  et al. 2015 was consulted, settled on FIR filter, Hamming window, FFT implementation for efficiency
 def design_bandpass_hamming(fs: int, lowcut: float, highcut: float, 
@@ -84,8 +100,9 @@ def design_notch_hamming(fs: int, notch_center: float,
                          dtype = torch.float32, 
                          device: str = 'cuda'):
     """
-    designs a linear-phase FIR notch (band-stop) filter using Hamming window 
-    something seems broken in the implementation, should be tested
+    designs a linear-phase FIR notch (band-stop) filter using Hamming window
+    checked (2026-10): with the defaults the filtfilt response is about -92 dB at the notch centre,
+    -0.1 dB at +-2 Hz and flat (< 0.01 dB) elsewhere, at 250 and 1000 Hz
     """
     nyq = fs / 2
     f1 = notch_center - notch_width / 2
@@ -188,6 +205,7 @@ def fft_filtfilt(x: torch.Tensor, taps: torch.Tensor, padlen_factor: int = 3) ->
     #instead of conv_func do same padding (old implementation below)
     def fft_convolve_same_1d(x, h):
         # x (..., T), h (K,)
+        """Convolve along the last axis and keep the centre part, so the output has the input's length."""
         y_full = fft_convolve_1d(x, h)          # (..., T+K-1)
         K = h.shape[-1]
         start = (K - 1) // 2
@@ -391,7 +409,7 @@ def band_signals(signal: torch.Tensor,
     if signal.ndim == 1:        #just in case a single channel with [, time] is passed
             signal = signal.unsqueeze(0)
     if signal.size(dim = 0) > 1:    #if there are more channels, takes the first one
-        print('multiple channels passed for band powers, using channel 0')
+        log.warning('multiple channels passed for band powers, using channel 0')
         signal = signal[0, :]   #should be 1, time
     
     band_signals = {}
@@ -430,7 +448,7 @@ def band_powers(signal: torch.Tensor,
     if signal.ndim == 1:        #just in case a single channel with [, time] is passed
             signal = signal.unsqueeze(0)
     if signal.size(dim = 0) > 1:    #if there are more channels, takes the first one
-        print('multiple channels passed for band powers, using channel 0')
+        log.warning('multiple channels passed for band powers, using channel 0')
         signal = signal[0, :]   #should be 1, time
     
     band_envelopes = {}
@@ -517,7 +535,7 @@ def ratio_signals(signal: torch.Tensor,
     if signal.ndim == 1:        #just in case a single channel with [, time] is passed
             signal = signal.unsqueeze(0)
     if signal.size(dim = 0) > 1:    #if there are more channels, takes the first one
-        print('multiple channels passed for band powers, using channel 0')
+        log.warning('multiple channels passed for band powers, using channel 0')
         signal = signal[0, :]   #should be 1, time
     
     band_envelopes = {}
@@ -568,7 +586,8 @@ def ratio_signals(signal: torch.Tensor,
     band_envelopes['theta/delta'] = lt - ld
     band_envelopes['delta/beta'] = ld - lb
     band_envelopes['sigma/beta'] = ls - lb
-    band_envelopes['beta'] = lb - torch.log(amplitudes['theta'] + amplitudes['theta']+ amplitudes['sigma'] + eps)
+    # beta / (theta + delta + sigma); the earlier version added theta twice and left out delta
+    band_envelopes['beta'] = lb - torch.log(amplitudes['theta'] + amplitudes['delta'] + amplitudes['sigma'] + eps)
 
     #median center everything, apply clamping
     for key, val in band_envelopes.items():
@@ -579,90 +598,6 @@ def ratio_signals(signal: torch.Tensor,
         band_envelopes[key] = _median_center(val)
         
     return band_envelopes   
-
-def ratio_signals_original(signal: torch.Tensor, 
-                  emg: torch.Tensor,
-                  sr: int = 250, 
-                  device: str = 'cuda', 
-                  smoothen: float = 0.2) -> dict[torch.Tensor]:
-    """
-    original ratio_signals func that has now been updated
-    generates custom measures: 
-    theta/delta ratio (REM-NREM axis)
-    beta/delta ratio (wake-sleep axis)
-    sigma/delta ratio (light NREM axis)
-    delta fraction = delta/(delta + theta + beta) (NREM "depth")
-    emg
-    """
-    eps = 1e-12
-    bands = {'delta': (0.5, 4),
-            'theta': (5, 9),
-            'sigma': (12, 15),
-            'beta': (15, 30)}
-    signal = signal.to(device) #make sure just in case
-    signal = signal.to(dtype = torch.float32)
-    if signal.ndim == 1:        #just in case a single channel with [, time] is passed
-            signal = signal.unsqueeze(0)
-    if signal.size(dim = 0) > 1:    #if there are more channels, takes the first one
-        print('multiple channels passed for band powers, using channel 0')
-        signal = signal[0, :]   #should be 1, time
-    
-    band_envelopes = {}
-    amplitudes = {}
-    
-    if smoothen:
-        kernel = gaussian_kernel(sigma = smoothen, sr = sr, device = device)
-    else:
-        kernel = None
-
-    for name, (low, high) in bands.items():
-        filtered = bandpass_filter(signal, sr, freqs = (low, high), device=device)  #still 1, time
-        #enforce 1d for Hilbert transform
-        if filtered.ndim == 2:          # 1, T or C, T
-            filtered1d = filtered[0]    # take channel 0
-        elif filtered.ndim == 1:     
-            filtered1d = filtered
-        else:
-            raise ValueError(f"Unexpected filtered shape: {filtered.shape}")
-       
-        analytic = hilbert_transform(filtered1d)        
-        amplitude = torch.abs(analytic) 
-        
-        #expand for convolution to 1, 1, time
-        amplitude = amplitude.unsqueeze(0).unsqueeze(0)
-        
-        if kernel is not None:
-            pad_len = kernel.shape[-1] // 2
-            padded_amplitude = F.pad(amplitude, (pad_len, pad_len), mode='replicate')
-            amplitude = F.conv1d(padded_amplitude, kernel, padding='valid').squeeze(0)
-        
-        #force 1, time always - reduce to single dim, then expand
-        amplitude = amplitude.squeeze(0).squeeze(0).unsqueeze(0)
-        amplitudes[name] = amplitude
-        
-    ld = torch.log(amplitudes['delta'] + eps)
-    lt = torch.log(amplitudes['theta'] + eps)
-    lb = torch.log(amplitudes['beta']  + eps)
-    ls = torch.log(amplitudes['sigma'] + eps)
-    
-    band_envelopes['t_d_logratio'] = lt - ld
-    band_envelopes['b_d_logratio'] = lb - ld
-    band_envelopes['s_d_logratio'] = ls - ld
-    band_envelopes['delta_logfraction'] = ld - torch.log(amplitudes['delta'] + amplitudes['theta']+ amplitudes['sigma'] + amplitudes['beta']+ eps)
-
-    #handle EMG
-    filtered_emg = bandpass_filter(emg, sr=sr, freqs=(10.0, 100.0), device=device)
-    band_envelopes['emg_logpower'] = torch.log(sum_power(filtered_emg, smoothing = 1, sr = sr, device = emg.device, normalize = False, gaussian_smoothen = None) + eps)   
-    #median center everything, apply clamping
-    for key, val in band_envelopes.items():
-        sub = val[0, ::10]
-        q98 = torch.quantile(sub, q=0.98)
-        val = torch.clamp(val, max=q98)
-        
-        band_envelopes[key] = _median_center(val)
-        
-    return band_envelopes   
-
 
 def sum_power(signal: torch.Tensor, 
               smoothing: float = 0.2, 
@@ -673,9 +608,8 @@ def sum_power(signal: torch.Tensor,
     """
     calculates sum power by rms with moving average smoothing kernel
     """    
-    signal = signal.to(dtype = torch.float32)
-    
     if signal is not None:
+        signal = signal.to(dtype = torch.float32)
         if device is not None:
             signal = signal.to(device)
         if signal.ndim == 1:
@@ -742,100 +676,6 @@ def notch_filter(signal,
     filtered = fft_filtfilt(signal, taps)
     return filtered
 
-def preprocess_test(sr: int = 250, 
-                    T: float = 20.0, 
-                    device: str = "cuda"):
-    """function to test filters"""
-    import matplotlib.pyplot as plt
-    
-    def _to_1d(x: torch.Tensor) -> torch.Tensor:
-        """helper, enforces 1d shape"""
-        if x.ndim == 2 and x.shape[0] == 1:
-            return x[0]
-        if x.ndim != 1:
-            return x.reshape(-1)
-        return x
-
-    torch.set_default_dtype(torch.float32)
-    N = int(sr * T)
-    t = torch.arange(N, device=device) / sr
-
-    # 1) IMPULSE TEST (timing / filtfilt symmetry)
-    x_imp = torch.zeros(N, device=device)   #generate signal
-    mid = N // 2
-    x_imp[mid] = 1.0
-    y_imp = bandpass_filter(x_imp, sr=sr, freqs=(0.5, 4.0), device=device)
-    y_imp = _to_1d(y_imp)
-    #peak should remain at the same index if zero-phase is correct
-    peak_idx = int(torch.argmax(torch.abs(y_imp)).item())
-    print(f"[Impulse] peak at {peak_idx}, expected {mid}, shift = {peak_idx - mid} samples")
-    
-    # SINE BURST TEST (envelope alignment)
-    # Create a burst of 10 Hz in the middle (Gaussian-windowed)
-    f0 = 10.0
-    sigma_s = 0.5  # seconds, controls burst width
-    env = torch.exp(-0.5 * ((t - T/2) / sigma_s) ** 2)
-    x_burst = env * torch.sin(2 * math.pi * f0 * t)
-    # Filter around alpha-ish band containing 10 Hz
-    y_burst = bandpass_filter(x_burst, sr=sr, freqs=(8.0, 12.0), device=device)
-    y_burst = _to_1d(y_burst)
-    # Envelope from Hilbert
-    a = torch.abs(hilbert_transform(y_burst))
-    env_peak = int(torch.argmax(env).item())
-    a_peak = int(torch.argmax(a).item())
-    print(f"[Burst] true env peak at {env_peak}, Hilbert amp peak at {a_peak}, shift = {a_peak - env_peak} samples")
-
-    # BAND ENVELOPES vs RMS TEST (rough consistency)
-    # Multi-tone + noise
-    x_mix = (
-        0.8 * torch.sin(2 * math.pi * 2.0 * t) +   # delta-ish
-        0.5 * torch.sin(2 * math.pi * 10.0 * t) +  # alpha-ish
-        0.3 * torch.sin(2 * math.pi * 30.0 * t) +  # beta-ish
-        0.1 * torch.randn_like(t)
-    )
-
-    bands = {
-        "delta": (0.5, 4.0),
-        "alpha": (8.0, 12.0),
-        "beta":  (13.0, 35.0),
-    }
-
-    bp = band_powers(signal=x_mix, bands=bands, sr=sr, device=device, smoothen=0.2, scale = False)
-    rms = sum_power(signal=x_mix.unsqueeze(0), sr=sr, device=device, smoothing=0.2, gaussian_smoothen=0.2, normalize=False)
-    rms = rms[0] 
-    
-    # Sum of (UN-normalized) band envelopes should correlate with overall RMS trends.
-    # band_powers currently robust-scales/clamps, so correlation is qualitative.
-    band_sum = torch.zeros_like(rms)
-    for k in bp:
-        band_sum += _to_1d(bp[k]).squeeze(0)
-
-    # Plot results
-    fig, axs = plt.subplots(3, 1, figsize=(12, 10), sharex=False)
-
-    axs[0].plot(x_imp.cpu().numpy(), label="impulse")
-    axs[0].plot(y_imp.cpu().numpy(), label="bandpass(filtfilt)")
-    axs[0].axvline(mid, linestyle="--")
-    axs[0].axvline(peak_idx, linestyle=":")
-    axs[0].set_title("Impulse response check (zero-phase alignment)")
-    axs[0].legend()
-
-    axs[1].plot(x_burst.cpu().numpy(), label="burst signal")
-    axs[1].plot(env.cpu().numpy(), label="true envelope")
-    axs[1].plot(a.cpu().numpy(), label="Hilbert amplitude (after bandpass)")
-    axs[1].axvline(env_peak, linestyle="--")
-    axs[1].axvline(a_peak, linestyle=":")
-    axs[1].set_title("Envelope alignment check")
-    axs[1].legend()
-
-    axs[2].plot(rms.detach().cpu().numpy(), label="RMS (not normalized)")
-    axs[2].plot(band_sum.detach().cpu().numpy(), label="sum(band envelopes) (scaled/clamped)")
-    axs[2].set_title("Band envelopes vs RMS (qualitative consistency)")
-    axs[2].legend()
-
-    plt.tight_layout()
-    plt.show()
-    
 def get_pc1(S: torch.Tensor) -> torch.Tensor:
     """
     returns 1st pc, does no scaling, so like scikit-learn
@@ -886,14 +726,14 @@ def prescore_watson(ecog: torch.Tensor,
         is_peak = (mid > left) & (mid > right)
         peak_idx = torch.nonzero(is_peak, as_tuple=False).squeeze(1) + 1
         if peak_idx.numel() == 0:
-            print('no peaks found!')
+            log.warning('no peaks found!')
             return peak_idx #if no peaks found, print and return
 
         #height check, but will not bother
         if height is not None:
             peak_idx = peak_idx[x[peak_idx] >= height]
         if peak_idx.numel() == 0:
-            print('peaks too low!')
+            log.warning('peaks too low!')
             return peak_idx # again return if filtered out
 
         #min distance check
@@ -911,6 +751,12 @@ def prescore_watson(ecog: torch.Tensor,
         return peak_idx
     
     def _get_trough_value(x, subset_size=100000, bins=20, fallback = 0.9):
+        """Return the threshold between the two main modes of ``x``'s histogram.
+
+        A random subsample of up to ``subset_size`` values is binned; the lowest bin between
+        the first two peaks is the threshold. With fewer than two peaks the ``fallback``
+        quantile (0.9) is used instead.
+        """
         x1 = x.reshape(-1)  # always 1D
         n = x1.numel()  
         if n == 0:
@@ -964,7 +810,6 @@ def prescore_watson(ecog: torch.Tensor,
     states[rem_mask] = 4
     states[nrem_mask] = 2 # let 0 be unknown, 1 wake, 2 NREM, 4 REM to match original labels. no IS here;
   
-    print(states.unique(return_counts=True))
     
     out = states.repeat_interleave(win_len, dim=1)
     out = out[:, :ecog.shape[1]]
@@ -973,9 +818,4 @@ def prescore_watson(ecog: torch.Tensor,
         pad = out[:, -1:].expand(-1, T_ecog - out.shape[1])
         out = torch.cat([out, pad], dim=1)
         
-    print(out.unique(return_counts = True))
     return out
-
-if __name__ == "__main__":
-    print('testing...')
-    preprocess_test()

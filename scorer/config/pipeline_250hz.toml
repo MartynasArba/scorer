@@ -1,0 +1,107 @@
+# 250 Hz single-channel pipeline: 4-s windows of 1000 samples.
+#   python -m scorer.pipeline.run --config scorer/config/pipeline_250hz.toml --stages inspect   (check labels first)
+#   python -m scorer.pipeline.run --config scorer/config/pipeline_250hz.toml                    (every enabled stage)
+# Save a copy before editing (the GUI's training tab offers "new from template"). Relative paths are
+# relative to the folder you run from; TOML literal strings ('...') need no escaping of Windows backslashes.
+# pipeline_128hz.toml is the same pipeline for 128 Hz data; only [signal], [cache], [datasets] and the
+# SimCLR shuffle buffer differ. GUI preprocessing: "preset: windows for the 250 Hz models".
+# Every key is documented in scorer/pipeline/config.py; an unknown key stops the run.
+
+[run]
+name = "250hz"            # outputs go to <runs_dir>/<name>/; same name = resume
+mode = "tuned"            # tuned: align to the target's unlabeled inputs (labels never read), then score
+                          # zeroshot: skip alignment; heads use the SupCon encoder. Both modes share
+                          # prepare/simclr/supcon in one run folder; embed/heads/evaluate are kept per mode.
+runs_dir = 'runs'
+seed = 0
+device = "auto"           # auto | cuda | cpu
+label_scheme = "3state"   # Wake / NREM(+IS) / REM, unlabeled ignored
+num_workers = 2           # DataLoader workers for the window streams
+
+[signal]
+sample_rate = 250
+win_len = 1000
+channels = [0]
+lowpass_hz = 49.0
+clip = 4.0
+cache_dtype = "float16"   # normalised values are within +-4, float16 keeps ~1e-3 precision at half the RAM/disk
+max_len_mismatch = 1      # tolerated X/y length difference per chunk (partial last epoch); larger raises
+
+[cache]
+root = 'data/cache_250hz'
+
+# [encoder]               # default: the single-channel SCDSSleepCNN. EEG + EMG (scorer_study):
+# arch = "DualSignalSCDS"
+# plugin = "scorer_study.models"   # and [signal] channels = [0, 1]
+
+[datasets]                # name = folder with one sub-folder per recording (X*.pt / y*.pt), or a .txt list of folders
+                          # python -m scorer.data.external_dataset_conversions --raw-root <downloads> --sample-rate 250
+mssv = 'data/250HZ_CONVERTED/mssv'
+mlsnet = 'data/250HZ_CONVERTED/mlsnet'
+oxford_test = 'data/250HZ_CONVERTED/oxford_test'
+
+[simclr]
+datasets = ["mssv", "mlsnet"]
+epochs = 200
+batch_size = 2048
+lr = 5e-5
+temperature = 0.15
+drop_unlabeled = false
+loader_augment = false
+aug_scale_log10_range = 0.1
+buffer_windows = 50000    # RAM per worker ~ buffer_windows x win_len x 4 B (= 200 MB)
+
+[supcon]
+datasets = ["mssv"]
+init = "simclr"           # continue from this run's SimCLR encoder (+ projection head)
+balance = "undersample"
+epochs = 200
+batch_size = 2048
+lr = 1e-5
+aug_scale_log10_range = 0.1
+temperature = 0.2
+
+[adversarial]
+source = ["mssv"]
+target = ["oxford_test"]  # only its inputs are used; scores on it are "tuned" (semi-zero-shot) - see run.mode
+init = "supcon"
+epochs = 10
+batch_size = 1024
+lr_encoder = 2e-6
+lr_freq_flatten = 1e-5
+lr_heads = 1e-3
+
+[embed]
+encoder = "auto"          # adversarial -> supcon -> simclr output of this run, or a checkpoint path
+batch_size = 2048
+
+[context_rf]
+train = ["mssv"]
+k = 1
+embedding_norm = "none"   # none | recording
+max_train_windows = 300000   # RF RAM ~ windows x (2k+1) x 512 x 4 B (300k -> 1.8 GB)
+
+[context_mlp]
+train = ["mssv"]
+val = ["oxford_test"]
+k = 3
+epochs = 20
+batch_size = 4096
+lr = 1e-3
+embedding_norm = "recording"  # z-score embeddings per recording: the v2 study's best head (MLP_RZ); "none" = plain
+
+[gru]
+enabled = false
+train = ["mssv"]
+val = ["oxford_test"]
+
+[linear_probe]
+enabled = false
+train = ["mssv"]
+val = ["oxford_test"]
+
+[evaluate]
+datasets = ["oxford_test"]
+heads = ["context_mlp", "context_rf"]
+smooth_sigma = 0.0
+heuristics = "lite"       # none | lite | full
